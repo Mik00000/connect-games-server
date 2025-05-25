@@ -204,9 +204,9 @@ io.on("connection", (socket: Socket) => {
 
     // Якщо кімната була пуста і хтось підключається, цей "хтось" НЕ стає адміном, адмін вже був призначений при створенні.
     // Адмін може змінитися тільки якщо поточний адмін вийде.
-    // if (room.players.length === 0 && !room.admin) {
-    //   room.admin = socket.id;
-    // }
+    if (room.players.length === 0 && !room.admin) {
+      room.admin = socket.id;
+    }
 
     room.players.push(socket.id);
     socket.join(roomId);
@@ -239,25 +239,27 @@ io.on("connection", (socket: Socket) => {
           console.log(`Room ${roomId} is now empty. Setting deletion timer.`);
           if (room.deletionTimeoutId) clearTimeout(room.deletionTimeoutId); // Очистити попередній таймер, якщо є
           room.deletionTimeoutId = setTimeout(() => {
-            if (games.has(roomId) && games.get(roomId)?.players.length === 0) {
-                io.to(roomId).emit("roomDeleted", "Room was deleted due to inactivity.");
-                games.delete(roomId);
-                console.log(`Room ${roomId} automatically deleted after inactivity.`);
-            }
+              if (games.has(roomId) && games.get(roomId)?.players.length === 0) {
+                  io.to(roomId).emit("roomDeleted", "Room was deleted due to inactivity.");
+                  games.delete(roomId);
+                  console.log(`Room ${roomId} automatically deleted after inactivity.`);
+              }
           }, 10 * 60 * 1000); // 10 хвилин
           room.admin = null; // Немає гравців - немає адміна
         } else if (room.admin === leavingSocket.id) {
           // Адмін вийшов, призначаємо нового адміна (першого гравця у списку)
           room.admin = room.players[0];
           console.log(`Admin ${leavingSocket.id} left. New admin for room ${roomId} is ${room.admin}.`);
-          io.to(roomId).emit("adminChanged", room.admin);
+          io.to(roomId).emit("adminChanged", room.admin); // Можна також включити в roomUpdate
         }
 
         // Оновлюємо інформацію для решти гравців
         io.to(roomId).emit("roomUpdate", {
           players: room.players,
           admin: room.admin,
-          // state не змінюємо, якщо тільки вихід гравця не тригерить зміну стану
+          maxPlayers: room.maxPlayers, // Передаємо maxPlayers
+          state: room.state, // Передаємо state
+          gameType: room.gameType, // Передаємо gameType
         });
     }
   };

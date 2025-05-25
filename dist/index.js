@@ -144,9 +144,9 @@ io.on("connection", (socket) => {
         }
         // Якщо кімната була пуста і хтось підключається, цей "хтось" НЕ стає адміном, адмін вже був призначений при створенні.
         // Адмін може змінитися тільки якщо поточний адмін вийде.
-        // if (room.players.length === 0 && !room.admin) {
-        //   room.admin = socket.id;
-        // }
+        if (room.players.length === 0 && !room.admin) {
+            room.admin = socket.id;
+        }
         room.players.push(socket.id);
         socket.join(roomId);
         // Надсилаємо оновлену інформацію всім у кімнаті
@@ -187,13 +187,15 @@ io.on("connection", (socket) => {
                 // Адмін вийшов, призначаємо нового адміна (першого гравця у списку)
                 room.admin = room.players[0];
                 console.log(`Admin ${leavingSocket.id} left. New admin for room ${roomId} is ${room.admin}.`);
-                io.to(roomId).emit("adminChanged", room.admin);
+                io.to(roomId).emit("adminChanged", room.admin); // Можна також включити в roomUpdate
             }
             // Оновлюємо інформацію для решти гравців
             io.to(roomId).emit("roomUpdate", {
                 players: room.players,
                 admin: room.admin,
-                // state не змінюємо, якщо тільки вихід гравця не тригерить зміну стану
+                maxPlayers: room.maxPlayers, // Передаємо maxPlayers
+                state: room.state, // Передаємо state
+                gameType: room.gameType, // Передаємо gameType
             });
         }
     };
