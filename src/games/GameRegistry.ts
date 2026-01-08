@@ -1,7 +1,7 @@
 // src/games/GameRegistry.ts
 import { IGameLogic } from "../types/game-engine.js";
 import { TicTacToeLogic } from "./TicTacToe.js";
-import { ConnectFourLogic } from "./ConnecrFour.js";
+import { ConnectFourLogic } from "./ConnectFour.js";
 // import { BattleshipLogic } from "./Battleship.js";
   
 export class GameRegistry {

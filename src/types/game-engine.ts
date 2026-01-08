@@ -11,6 +11,7 @@ export interface MoveResult<State> {
   newState: State;
   isGameFinished: boolean;
   winnerId?: string | null; // null якщо нічия
+  message?: string;
 }
 
 // Інтерфейс, який має реалізувати кожна гра (Сапер, Морський бій і т.д.)
@@ -31,4 +32,6 @@ export interface IGameLogic<State, Move> {
   // Туман війни
   getPlayerView(state: State, playerId: string): any;
   getSpectatorView(state: State): any;
+
+  handleTurnTimeout?(state: State, playerId: string): MoveResult<State>;
 }

@@ -1,5 +1,5 @@
 import { TicTacToeLogic } from "./TicTacToe.js";
-import { ConnectFourLogic } from "./ConnecrFour.js";
+import { ConnectFourLogic } from "./ConnectFour.js";
 // import { BattleshipLogic } from "./Battleship.js";
 export class GameRegistry {
     static getGameLogic(gameType) {

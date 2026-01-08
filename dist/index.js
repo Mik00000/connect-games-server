@@ -9,7 +9,9 @@ import { SessionManager } from "./utils/sessionManager.js";
 const app = express();
 // Middleware
 app.use(cors({
-    origin: process.env.NODE_ENV === "production" ? ["https://yourdomain.com"] : ["http://localhost:3000"],
+    origin: process.env.NODE_ENV === "production"
+        ? ["https://yourdomain.com"]
+        : ["http://localhost:3000"],
     credentials: true,
 }));
 app.use(express.json({ limit: "1mb" }));
@@ -24,7 +26,9 @@ app.get("/health", (req, res) => {
 const server = http.createServer(app);
 const io = new Server(server, {
     cors: {
-        origin: process.env.NODE_ENV === "production" ? ["https://yourdomain.com"] : ["http://localhost:3000"],
+        origin: process.env.NODE_ENV === "production"
+            ? ["https://yourdomain.com"]
+            : ["http://localhost:3000"],
         methods: ["GET", "POST"],
         credentials: true,
     },
@@ -70,9 +74,15 @@ io.on("connection", (socket) => {
         callback(result);
     });
     // Game state events (NEW ARCHITECTURE)
-    // ВАЖЛИВО: Замість updateGameState (клієнт надсилає стейт), 
+    // ВАЖЛИВО: Замість updateGameState (клієнт надсилає стейт),
     // ми слухаємо makeMove (клієнт надсилає дію)
     // Тобі потрібно буде змінити ClientToServerEvents у типах, додавши makeMove
+    socket.on("startGame", async (callback) => {
+        if (!(await generalLimiter(socket)))
+            return;
+        const result = await roomManager.startGame(socket);
+        callback(result);
+    });
     socket.on("makeMove", async (moveData, callback) => {
         if (!(await gameLimiter(socket)))
             return;
@@ -93,6 +103,12 @@ io.on("connection", (socket) => {
         const result = await roomManager.redoMove(socket);
         callback(result);
     });
+    socket.on("sendVote", async (data, callback) => {
+        if (!(await generalLimiter(socket)))
+            return;
+        const result = await roomManager.handleVote(socket, data.type);
+        callback(result);
+    });
     // Chat events
     socket.on("sendChatMessage", async (data, callback) => {
         if (!(await chatLimiter(socket)))
@@ -105,6 +121,12 @@ io.on("connection", (socket) => {
         if (!(await generalLimiter(socket)))
             return;
         const result = await roomManager.updateRolePermissions(socket, data.role, data.permissions);
+        callback(result);
+    });
+    socket.on("updatePlayerData", async (data, callback) => {
+        if (!(await playerDataLimiter(socket)))
+            return;
+        const result = await roomManager.updatePlayerData(socket, data.gameData);
         callback(result);
     });
     // Disconnect handling

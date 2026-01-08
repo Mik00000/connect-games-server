@@ -8,10 +8,12 @@ export class RoomManager {
         this.io = io;
         this.rooms = new Map();
         this.socketToPlayerId = new Map();
-        this.cleanupInterval = setInterval(() => this.cleanupInactiveRooms(), 2 * 60 * 1000);
+        this.cleanupInterval = setInterval(() => this.cleanupInactiveRooms(), 5 * 1000 // Перевіряємо кожні 5 секунд
+        );
         this.sessionCleanupInterval = setInterval(() => {
             SessionManager.cleanupExpiredSessions(30 * 60 * 1000);
         }, 10 * 60 * 1000);
+        this.timeoutInterval = setInterval(() => this.checkTimeouts(), 500);
     }
     // --- Create Room ---
     async createRoom(socket, data) {
@@ -24,6 +26,9 @@ export class RoomManager {
                     error: {
                         code: "ALREADY_IN_ROOM",
                         message: "Leave current room first",
+                        details: {
+                            roomId: SessionManager.getPlayerRoom(existingPlayerId),
+                        },
                     },
                 };
             }
@@ -57,6 +62,7 @@ export class RoomManager {
                 adminReturnTimeout: 5 * 60 * 1000,
                 playerReturnTimeout: 5 * 60 * 1000,
                 emptyRoomTimeout: 5 * 60 * 1000,
+                warningTimeout: 60 * 1000, // Попередження за 1 хвилину до видалення
                 ...data.settings,
             };
             const room = {
@@ -84,6 +90,7 @@ export class RoomManager {
                 createdAt: now,
                 lastActivity: now,
                 status: "waiting",
+                activeVote: null,
             };
             this.rooms.set(roomId, room);
             this.socketToPlayerId.set(socket.id, playerId);
@@ -118,6 +125,9 @@ export class RoomManager {
                     error: {
                         code: "ALREADY_IN_ROOM",
                         message: "Leave current room first",
+                        details: {
+                            roomId: SessionManager.getPlayerRoom(existingPlayerId),
+                        },
                     },
                 };
             }
@@ -465,6 +475,185 @@ export class RoomManager {
             };
         }
     }
+    async startGame(socket) {
+        const playerId = this.socketToPlayerId.get(socket.id);
+        const roomId = this.getPlayerRoom(socket.id);
+        if (!roomId || !playerId)
+            return {
+                success: false,
+                error: { code: "NOT_FOUND", message: "Not in room" },
+            };
+        const room = this.rooms.get(roomId);
+        if (!room)
+            return {
+                success: false,
+                error: { code: "NOT_FOUND", message: "Room not found" },
+            };
+        if (room.adminId !== playerId) {
+            return {
+                success: false,
+                error: { code: "DENIED", message: "Only admin can start game" },
+            };
+        }
+        if (room.players.size < 2) {
+            return {
+                success: false,
+                error: {
+                    code: "NOT_ENOUGH_PLAYERS",
+                    message: "Need at least 2 players",
+                },
+            };
+        }
+        // Змінюємо статус
+        room.status = "playing";
+        room.activeVote = null;
+        // Скидаємо стейт гри до початкового (на всяк випадок)
+        const gameLogic = GameRegistry.getGameLogic(room.gameType);
+        const playerProfiles = Array.from(room.players.values()).map((p) => ({
+            id: p.id,
+            username: p.username,
+            isOnline: p.isOnline,
+            gameData: p.gameData,
+        }));
+        room.state = gameLogic.getInitialState(null, playerProfiles);
+        room.stateHistory = [structuredClone(room.state)];
+        room.redoStack = [];
+        // Повідомляємо всіх, що гра почалась
+        this.io.to(roomId).emit("gameStarted", { roomId });
+        // Також надсилаємо оновлений стейт
+        this.io.to(roomId).emit("roomUpdated", { room: this.serializeRoom(room) });
+        await this.broadcastGameState(room);
+        return { success: true };
+    }
+    // --- Update Player Data (Color, etc) ---
+    async updatePlayerData(socket, gameData) {
+        const playerId = this.socketToPlayerId.get(socket.id);
+        const roomId = this.getPlayerRoom(socket.id);
+        if (!roomId || !playerId)
+            return {
+                success: false,
+                error: { code: "NOT_FOUND", message: "Not in room" },
+            };
+        const room = this.rooms.get(roomId);
+        if (!room)
+            return {
+                success: false,
+                error: { code: "NOT_FOUND", message: "Room not found" },
+            };
+        const player = room.players.get(playerId);
+        if (!player)
+            return {
+                success: false,
+                error: { code: "NOT_FOUND", message: "Player not found" },
+            };
+        // Оновлюємо дані (наприклад, колір)
+        if (gameData) {
+            player.gameData = { ...player.gameData, ...gameData };
+            // Якщо передали username в gameData (хоча краще окремо, але для простоти хай буде тут або окремим полем)
+            if (gameData.username) {
+                player.username = SecurityManager.sanitizeUsername(gameData.username);
+            }
+        }
+        this.io.to(roomId).emit("roomUpdated", { room: this.serializeRoom(room) });
+        return { success: true };
+    }
+    // --- Generic Vote Handler ---
+    async handleVote(socket, type) {
+        const playerId = this.socketToPlayerId.get(socket.id);
+        const roomId = this.getPlayerRoom(socket.id);
+        if (!roomId || !playerId)
+            return {
+                success: false,
+                error: { code: "AUTH", message: "Not authorized" },
+            };
+        const room = this.rooms.get(roomId);
+        if (!room)
+            return {
+                success: false,
+                error: { code: "NO_ROOM", message: "Room not found" },
+            };
+        if (room.state.gameStartTime && Date.now() < room.state.gameStartTime) {
+            return {
+                success: false,
+                error: { code: "GAME_STARTING", message: "Wait for game to start" },
+            };
+        }
+        // Ініціалізація або зміна типу голосування
+        if (!room.activeVote || room.activeVote.type !== type) {
+            room.activeVote = {
+                type: type,
+                voters: [],
+            };
+        }
+        // Додаємо голос, якщо його ще немає
+        if (!room.activeVote.voters.includes(playerId)) {
+            room.activeVote.voters.push(playerId);
+        }
+        const requiredVotes = room.players.size;
+        const currentVotes = room.activeVote.voters.length;
+        this.addSystemMessage(room, `${room.players.get(playerId)?.username} voted for ${type} (${currentVotes}/${requiredVotes})`);
+        if (currentVotes >= requiredVotes) {
+            // ВАЖЛИВО: Спочатку очищаємо голоси!
+            // Щоб serializedRoom, який полетить у executeVoteAction, вже був чистим
+            room.activeVote = null;
+            // Тепер виконуємо дію (яка надішле оновлений стейт клієнтам)
+            await this.executeVoteAction(room, type);
+        }
+        else {
+            // Якщо голосів ще недостатньо - просто оновлюємо прогрес
+            this.io
+                .to(roomId)
+                .emit("roomUpdated", { room: this.serializeRoom(room) });
+        }
+        return { success: true };
+    }
+    // Виконавець дій
+    async executeVoteAction(room, type) {
+        switch (type) {
+            case "restart":
+                await this.performGameRestart(room);
+                break;
+            case "pause":
+                this.togglePause(room);
+                break;
+        }
+    }
+    // Той самий метод рестарту, що ми писали раніше (тільки тепер він приватний helper)
+    async performGameRestart(room) {
+        room.status = "playing";
+        room.activeVote = null; // Гарантована очистка
+        room.redoStack = [];
+        const gameLogic = GameRegistry.getGameLogic(room.gameType);
+        const playerProfiles = Array.from(room.players.values()).map((p) => ({
+            id: p.id,
+            username: p.username,
+            isOnline: p.isOnline,
+            gameData: p.gameData,
+        }));
+        room.state = gameLogic.getInitialState(null, playerProfiles);
+        room.stateHistory = [structuredClone(room.state)];
+        this.addSystemMessage(room, "🔄 Game restarted!");
+        // Спочатку повідомляємо про старт
+        this.io.to(room.id).emit("gameStarted", { roomId: room.id });
+        // Потім надсилаємо "чисту" кімнату
+        this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
+        // І нарешті новий стан гри
+        await this.broadcastGameState(room);
+    }
+    // --- Heartbeat ---
+    async handleHeartbeat(socket) {
+        const playerId = this.socketToPlayerId.get(socket.id);
+        if (!playerId)
+            return { success: false };
+        const roomId = SessionManager.getPlayerRoom(playerId);
+        if (!roomId)
+            return { success: false };
+        const room = this.rooms.get(roomId);
+        if (!room)
+            return { success: false };
+        room.lastActivity = Date.now();
+        return { success: true };
+    }
     // --- Helpers ---
     async broadcastGameState(room) {
         const gameLogic = GameRegistry.getGameLogic(room.gameType);
@@ -501,6 +690,89 @@ export class RoomManager {
         if (room.chatHistory.length > 100)
             room.chatHistory.shift();
         this.io.to(room.id).emit("chatMessage", msg);
+    }
+    async checkTimeouts() {
+        const now = Date.now();
+        const TURN_LIMIT = 22 * 1000 + 500; // 22с + 0.5с буфер
+        for (const room of this.rooms.values()) {
+            if (room.status !== "playing" || room.state.isFinished)
+                continue;
+            const currentPlayerId = room.state.currentTurn;
+            if (!currentPlayerId)
+                continue;
+            const timer = room.state.timers?.[currentPlayerId];
+            if (!timer)
+                continue;
+            const timeSpent = Math.max(0, now - timer.lastMoveTimestamp);
+            const totalTimeLeft = timer.totalTime - timeSpent;
+            // 1. Загальний час (Тут все ще програш)
+            if (totalTimeLeft <= 0) {
+                await this.handleTimeoutLoss(room, currentPlayerId, "Total time is up!");
+                continue;
+            }
+            // 2. Час на хід (ТУТ ЗМІНИ)
+            if (timeSpent > TURN_LIMIT) {
+                const gameLogic = GameRegistry.getGameLogic(room.gameType);
+                // Перевіряємо, чи гра підтримує обробку таймауту (наш новий метод)
+                if (gameLogic.handleTurnTimeout) {
+                    const result = gameLogic.handleTurnTimeout(room.state, currentPlayerId);
+                    room.state = result.newState;
+                    room.lastActivity = now;
+                    if (result.message) {
+                        const playerName = room.players.get(currentPlayerId)?.username || "Player";
+                        this.addSystemMessage(room, `⌛ ${playerName} ${result.message}`);
+                    }
+                    if (result.isGameFinished) {
+                        room.status = "finished";
+                        const winnerName = result.winnerId
+                            ? room.players.get(result.winnerId)?.username
+                            : "Nobody";
+                        this.addSystemMessage(room, `Game Over! Winner: ${winnerName}`);
+                    }
+                    // Оновлюємо всіх
+                    await this.broadcastGameState(room);
+                }
+                else {
+                    // Fallback для ігор, які ще не мають handleTurnTimeout (стара поведінка - програш)
+                    await this.handleTimeoutLoss(room, currentPlayerId, "Turn time is up!");
+                }
+            }
+        }
+    }
+    // Helper для програшу (щоб не дублювати код)
+    async handleTimeoutLoss(room, loserId, reason) {
+        room.state.timers[loserId].totalTime = 0;
+        room.state.isFinished = true;
+        const winnerId = room.state.players.find((id) => id !== loserId);
+        room.state.winner = winnerId || null; // null якщо somehow нікого немає
+        room.status = "finished";
+        this.addSystemMessage(room, `⏳ ${reason}`);
+        await this.broadcastGameState(room);
+    }
+    togglePause(room) {
+        const now = Date.now();
+        if (room.status === "playing") {
+            // СТАВИМО ПАУЗУ
+            room.status = "paused";
+            room.pausedAt = now;
+            this.addSystemMessage(room, "⏸ Game paused by voting");
+        }
+        else if (room.status === "paused") {
+            // ЗНІМАЄМО ПАУЗУ
+            room.status = "playing";
+            // Магія часу: коригуємо таймстемпи
+            if (room.pausedAt) {
+                const pauseDuration = now - room.pausedAt;
+                // Додаємо час паузи до lastMoveTimestamp кожного гравця
+                // Це ніби "вирізає" час паузи з історії
+                Object.values(room.state.timers).forEach((timer) => {
+                    timer.lastMoveTimestamp += pauseDuration;
+                });
+                room.pausedAt = undefined;
+            }
+            this.addSystemMessage(room, "▶ Game resumed");
+        }
+        this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
     }
     getRoomById(roomId) {
         return this.rooms.get(roomId);
@@ -547,6 +819,7 @@ export class RoomManager {
             createdAt: room.createdAt,
             lastActivity: room.lastActivity,
             status: room.status,
+            activeVote: room.activeVote,
         };
     }
     serializePlayer(p) {
@@ -557,6 +830,7 @@ export class RoomManager {
             role: p.role,
             joinedAt: p.joinedAt,
             isOnline: p.isOnline,
+            gameData: p.gameData,
         };
     }
     cleanupInactiveRooms() {
@@ -573,6 +847,19 @@ export class RoomManager {
                     message: "Inactivity timeout",
                 });
                 this.rooms.delete(roomId);
+            }
+            else if (room.settings.autoCleanup &&
+                room.settings.warningTimeout &&
+                now - room.lastActivity >
+                    room.settings.cleanupTimeout - room.settings.warningTimeout) {
+                // Перевіряємо, чи ми вже надсилали попередження недавно (щоб не спамити)
+                // Можна використати окреме поле, але поки що просто емітимо.
+                // Клієнт сам розбереться або можна додати room.warningSentAt
+                const timeLeft = room.settings.cleanupTimeout - (now - room.lastActivity);
+                this.io.to(roomId).emit("inactivityWarning", {
+                    message: "Room will be closed soon due to inactivity",
+                    timeLeft,
+                });
             }
         }
     }
@@ -597,5 +884,6 @@ export class RoomManager {
     destroy() {
         clearInterval(this.cleanupInterval);
         clearInterval(this.sessionCleanupInterval);
+        clearInterval(this.timeoutInterval);
     }
 }
