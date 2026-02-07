@@ -82,6 +82,9 @@ export class SessionManager {
     static removePlayerFromRoom(playerId) {
         this.playerRoomMap.delete(playerId);
     }
+    static updatePlayerRoom(playerId, roomId) {
+        this.playerRoomMap.set(playerId, roomId);
+    }
     static cleanupExpiredSessions(timeoutMs) {
         const now = Date.now();
         const expiredSessions = [];

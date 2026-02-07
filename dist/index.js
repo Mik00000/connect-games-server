@@ -50,20 +50,41 @@ io.on("connection", (socket) => {
     console.log(`🔌 User connected: ${socket.id} from ${socket.handshake.address}`);
     // Room management events
     socket.on("createRoom", async (data, callback) => {
-        if (!(await roomLimiter(socket)))
+        if (!(await roomLimiter(socket))) {
+            if (typeof callback === "function") {
+                callback({
+                    success: false,
+                    error: { code: "RATE_LIMITED", message: "Too many requests" },
+                });
+            }
             return;
+        }
         const result = await roomManager.createRoom(socket, data);
         callback(result);
     });
     socket.on("joinRoom", async (data, callback) => {
-        if (!(await roomLimiter(socket)))
+        if (!(await roomLimiter(socket))) {
+            if (typeof callback === "function") {
+                callback({
+                    success: false,
+                    error: { code: "RATE_LIMITED", message: "Too many requests" },
+                });
+            }
             return;
+        }
         const result = await roomManager.joinRoom(socket, data);
         callback(result);
     });
     socket.on("rejoinRoom", async (data, callback) => {
-        if (!(await roomLimiter(socket)))
+        if (!(await roomLimiter(socket))) {
+            if (typeof callback === "function") {
+                callback({
+                    success: false,
+                    error: { code: "RATE_LIMITED", message: "Too many requests" },
+                });
+            }
             return;
+        }
         const result = await roomManager.rejoinRoom(socket, data);
         callback(result);
     });
@@ -132,11 +153,13 @@ io.on("connection", (socket) => {
     // Disconnect handling
     socket.on("disconnect", (reason) => {
         console.log(`🔌 User disconnected: ${socket.id}. Reason: ${reason}`);
-        // RoomManager сам обробить це через прив'язку socketId -> playerId
-        // Для повної коректності можна явно викликати метод, якщо потрібно специфічну логіку
-        // Але в RoomManager ми використовуємо map socketToPlayerId, який очищаємо при rejoin/leave
-        // Тут краще додати явний метод handleDisconnect в RoomManager, як було раніше
-        // Я додав логіку перепідключення в rejoin, тому тут просто логуємо
+        // Graceful disconnect (set offline, don't remove immediately)
+        roomManager.handleDisconnect(socket);
+    });
+    socket.on("checkActiveSession", async (data, callback) => {
+        // No rate limit logic needed for this simple check, or lightweight one
+        const result = await roomManager.checkActiveSession(socket, data.userId);
+        callback(result);
     });
     socket.on("error", (error) => {
         console.error(`Socket error for ${socket.id}:`, error);

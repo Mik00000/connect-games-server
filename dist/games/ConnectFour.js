@@ -1,7 +1,7 @@
 const MAX_ROWS = 7;
 const MAX_COLS = 7;
 const PLAYER_MAX_GAME_TIME = 4 * 60 * 1000; // 4 хвилини
-const CIRCLE_TIMER_DURATION = 22 * 1000; // 22 секунди (в мс)
+const CIRCLE_TIMER_DURATION = 25 * 1000; // 25 секунди (в мс)
 const START_ANIMATION_DELAY = 4000;
 export class ConnectFourLogic {
     getInitialState(config, players) {
@@ -173,7 +173,7 @@ export class ConnectFourLogic {
         if (timer) {
             // Оскільки час вийшов, значить гравець витратив весь ліміт ходу
             // Але ми не хочемо знімати більше, ніж CIRCLE_TIMER_DURATION
-            const turnDuration = 22 * 1000;
+            const turnDuration = 25 * 1000;
             timer.totalTime -= turnDuration;
             // Якщо загальний час теж закінчився - тоді вже програш
             if (timer.totalTime <= 0) {

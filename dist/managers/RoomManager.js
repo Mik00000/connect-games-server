@@ -8,19 +8,20 @@ export class RoomManager {
         this.io = io;
         this.rooms = new Map();
         this.socketToPlayerId = new Map();
-        this.cleanupInterval = setInterval(() => this.cleanupInactiveRooms(), 5 * 1000 // Перевіряємо кожні 5 секунд
-        );
+        this.cleanupInterval = setInterval(() => this.cleanupInactiveRooms(), 5 * 1000);
         this.sessionCleanupInterval = setInterval(() => {
             SessionManager.cleanupExpiredSessions(30 * 60 * 1000);
         }, 10 * 60 * 1000);
-        this.timeoutInterval = setInterval(() => this.checkTimeouts(), 500);
+        this.timeoutInterval = setInterval(() => this.checkTimeouts(), 1000);
     }
     // --- Create Room ---
     async createRoom(socket, data) {
         try {
             validateCreateRoom(data);
             const existingPlayerId = this.socketToPlayerId.get(socket.id);
-            if (existingPlayerId && SessionManager.getPlayerRoom(existingPlayerId)) {
+            if (existingPlayerId &&
+                SessionManager.getPlayerRoom(existingPlayerId) &&
+                !data.force) {
                 return {
                     success: false,
                     error: {
@@ -46,7 +47,24 @@ export class RoomManager {
                 };
             }
             const roomId = SecurityManager.generateRoomId();
-            const playerId = SecurityManager.generatePlayerId();
+            // Use provided userId or generate new
+            const playerId = data.userId || SecurityManager.generatePlayerId();
+            // If session exists for this ID, we might need to handle it (e.g. force leave old room)
+            const existingRoomId = SessionManager.getPlayerRoom(playerId);
+            if (existingRoomId) {
+                if (!data.force) {
+                    return {
+                        success: false,
+                        error: {
+                            code: "ALREADY_IN_ROOM",
+                            message: "You are already in another room",
+                            details: { roomId: existingRoomId },
+                        },
+                    };
+                }
+                // Force leave old room using central logic
+                await this.handlePlayerRemoval(existingRoomId, playerId, "switch");
+            }
             const now = Date.now();
             const playerSession = SessionManager.createSession(playerId, socket.id, SecurityManager.sanitizeUsername(data.username), "admin", roomId);
             const initialState = gameLogic.getInitialState(data.initialState, [
@@ -60,9 +78,9 @@ export class RoomManager {
                 autoCleanup: true,
                 cleanupTimeout: 30 * 60 * 1000,
                 adminReturnTimeout: 5 * 60 * 1000,
-                playerReturnTimeout: 5 * 60 * 1000,
+                playerReturnTimeout: 45 * 1000, // 45 seconds timeout as requested
                 emptyRoomTimeout: 5 * 60 * 1000,
-                warningTimeout: 60 * 1000, // Попередження за 1 хвилину до видалення
+                warningTimeout: 60 * 1000, // Попередження за 1 хвилину до видалення // Actually meaningless for 45s timeout but ok for empty room
                 ...data.settings,
             };
             const room = {
@@ -118,20 +136,38 @@ export class RoomManager {
     async joinRoom(socket, data) {
         try {
             validateJoinRoom(data);
-            const existingPlayerId = this.socketToPlayerId.get(socket.id);
-            if (existingPlayerId && SessionManager.getPlayerRoom(existingPlayerId)) {
-                return {
-                    success: false,
-                    error: {
-                        code: "ALREADY_IN_ROOM",
-                        message: "Leave current room first",
-                        details: {
-                            roomId: SessionManager.getPlayerRoom(existingPlayerId),
+            const playerId = data.userId || SecurityManager.generatePlayerId();
+            const existingRoomId = SessionManager.getPlayerRoom(playerId);
+            const targetRoomId = data.roomId;
+            // 1. Якщо гравець вже в ІНШІЙ кімнаті
+            // 1. Якщо гравець вже в ІНШІЙ кімнаті
+            if (existingRoomId && existingRoomId !== targetRoomId) {
+                if (!data.force) {
+                    return {
+                        success: false,
+                        error: {
+                            code: "ALREADY_IN_ROOM",
+                            message: "You are already in another room",
+                            details: { roomId: existingRoomId },
                         },
-                    },
-                };
+                    };
+                }
+                // [FIX] Force disconnect old socket to prevent race conditions
+                const activeSession = SessionManager.getSession(playerId);
+                if (activeSession &&
+                    activeSession.socketId &&
+                    activeSession.socketId !== socket.id) {
+                    // If the player is reconnecting with a new socket but the old one is still considered "active",
+                    // force disconnect the old one so it doesn't process any late events or ghost the session.
+                    const oldSocket = this.io.sockets.sockets.get(activeSession.socketId);
+                    if (oldSocket) {
+                        console.log(`🔌 Force disconnecting old socket ${activeSession.socketId} for player ${playerId}`);
+                        oldSocket.disconnect(true);
+                    }
+                }
+                await this.handlePlayerRemoval(existingRoomId, playerId, "switch");
             }
-            const room = this.rooms.get(data.roomId);
+            const room = this.rooms.get(targetRoomId);
             if (!room)
                 return {
                     success: false,
@@ -146,19 +182,35 @@ export class RoomManager {
                     };
                 }
             }
-            const playerId = SecurityManager.generatePlayerId();
+            // If re-joining the SAME room (refresh page), logic below handles it via Session Reuse or Update
             const username = SecurityManager.sanitizeUsername(data.username);
-            const isNameTaken = [
-                ...room.players.values(),
-                ...room.spectators.values(),
-            ].some((p) => p.username === username);
-            if (isNameTaken)
-                return {
-                    success: false,
-                    error: { code: "USERNAME_TAKEN", message: "Username taken" },
-                };
+            // Check name collision only if it's a NEW player
+            const isRejoining = room.players.has(playerId) || room.spectators.has(playerId);
+            let finalUsername = username;
+            if (!isRejoining) {
+                let uniqueName = username;
+                let suffixAttempt = 0;
+                while (true) {
+                    const isNameTaken = [
+                        ...room.players.values(),
+                        ...room.spectators.values(),
+                    ].some((p) => p.username === uniqueName);
+                    if (!isNameTaken)
+                        break;
+                    const suffix = Math.floor(1000 + Math.random() * 9000);
+                    uniqueName = `Guest ${suffix}`;
+                    suffixAttempt++;
+                    if (suffixAttempt > 10)
+                        break;
+                }
+                finalUsername = uniqueName;
+            }
             let role = "player";
-            if (data.asSpectator || room.players.size >= room.maxPlayers) {
+            // Adjust logic: If rejoining, keep role. If new, check limits.
+            if (isRejoining) {
+                role = room.players.has(playerId) ? "player" : "spectator";
+            }
+            else if (data.asSpectator || room.players.size >= room.maxPlayers) {
                 if (!room.settings.allowSpectators)
                     return {
                         success: false,
@@ -171,36 +223,111 @@ export class RoomManager {
                     };
                 role = "spectator";
             }
-            const playerSession = SessionManager.createSession(playerId, socket.id, username, role, data.roomId);
+            // Create or Update Session
+            let playerSession = SessionManager.getSession(playerId);
+            if (playerSession) {
+                // Update existing session
+                SessionManager.setPlayerOnline(playerId, socket.id);
+                // Update username if changed
+                if (playerSession.username !== username)
+                    playerSession.username = username;
+                // Check if we need to update socketId (reconnect optimization)
+                if (playerSession.socketId !== socket.id) {
+                    SessionManager.setPlayerOnline(playerId, socket.id);
+                }
+                // CRITICAL FIX: Update role for the new room!
+                playerSession.role = role;
+            }
+            else {
+                playerSession = SessionManager.createSession(playerId, socket.id, finalUsername, role, data.roomId);
+                // --- COLOR COLLISION HANDLING ---
+                // Assuming data contains gameData (it usually comes from the client join logic if we sync it)
+                // If the client sends { ...data, gameData: { color: ... } }
+                const inputGameData = data.gameData || {};
+                const myColor = inputGameData.color;
+                if (myColor && role === "player") {
+                    // Check against other players
+                    let collision = false;
+                    for (const p of room.players.values()) {
+                        if (p.id === playerId)
+                            continue; // Skip self if reusing (though this block is for new session usually)
+                        const otherColor = p.gameData?.color;
+                        if (otherColor && this.areColorsSimilar(myColor, otherColor)) {
+                            collision = true;
+                            break;
+                        }
+                    }
+                    if (collision) {
+                        console.log(`Color collision for ${finalUsername}. Changing color.`);
+                        // Default switch: if collision, pick Blue (#0000FF) or Red (#FF0000) depending on what's taken?
+                        // User said: "if too similar... change to blue"
+                        // But if blue is taken, maybe red.
+                        // Let's safe-check Blue first.
+                        // If blue is also taken, fallback to random? Or just Green.
+                        inputGameData.color = "#0000FF"; // Try Blue
+                        // Verify again
+                        for (const p of room.players.values()) {
+                            if (p.gameData?.color &&
+                                this.areColorsSimilar(inputGameData.color, p.gameData.color)) {
+                                inputGameData.color = "#00FF00"; // Fallback to Green
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (Object.keys(inputGameData).length > 0) {
+                    playerSession.gameData = {
+                        ...playerSession.gameData,
+                        ...inputGameData,
+                    };
+                }
+            }
+            // Оновлюємо прив'язку сесії до поточної кімнати (якщо змінилась)
+            SessionManager.updatePlayerRoom(playerId, room.id);
             // 1. Оновлюємо менеджери кімнат (Networking шар)
             if (role === "player") {
                 room.players.set(playerId, playerSession);
                 // 2. ВАЖЛИВО: Оновлюємо СТАН гри через логіку (Game Logic шар)
                 const gameLogic = GameRegistry.getGameLogic(room.gameType);
-                room.state = gameLogic.addPlayer(room.state, {
-                    id: playerId,
-                    username,
-                    isOnline: true,
-                });
-                // Оновлюємо історію, щоб новий стан зберігся
-                room.stateHistory = [structuredClone(room.state)]; // Скидаємо історію або додаємо новий крок
+                // Перевіряємо чи гравець вже є в стейті (щоб не дублювати або не скидати)
+                const alreadyInState = room.state.players.includes(playerId);
+                if (!alreadyInState) {
+                    room.state = gameLogic.addPlayer(room.state, {
+                        id: playerId,
+                        username,
+                        isOnline: true,
+                    });
+                    // Оновлюємо історію, щоб новий стан зберігся
+                    room.stateHistory = [structuredClone(room.state)];
+                }
+                else {
+                    // Якщо гравець вже є, оновлюємо його статус в стейті (можливо логіка гри цього вимагає)
+                    // Наприклад, для ConnectFour ми просто впевнюємось що він там є.
+                }
             }
             else {
                 room.spectators.set(playerId, playerSession);
             }
+            // ВАЖЛИВО: Позначаємо гравця як ONLINE
+            playerSession.isOnline = true;
             this.socketToPlayerId.set(socket.id, playerId);
             room.lastActivity = Date.now();
             if (room.emptyRoomSince)
                 room.emptyRoomSince = undefined;
             await socket.join(data.roomId);
-            this.addSystemMessage(room, `${username} joined as ${role}`);
+            if (!isRejoining) {
+                this.addSystemMessage(room, `${username} joined as ${role}`);
+            }
+            else {
+                this.addSystemMessage(room, `${username} connected`);
+            }
             this.io
                 .to(data.roomId)
                 .emit("playerJoined", this.serializePlayer(playerSession));
             this.io
                 .to(data.roomId)
                 .emit("roomUpdated", { room: this.serializeRoom(room) });
-            // Бродкастимо новий стейт (де вже 2 гравці)
+            // Бродкастимо новий стейт
             await this.broadcastGameState(room);
             const gameLogic = GameRegistry.getGameLogic(room.gameType);
             const myView = role === "player"
@@ -412,6 +539,9 @@ export class RoomManager {
                 gameData: session.gameData,
             });
             this.addSystemMessage(room, `${session.username} reconnected`);
+            this.io
+                .to(data.roomId)
+                .emit("roomUpdated", { room: this.serializeRoom(room) });
             return { success: true };
         }
         catch (error) {
@@ -429,40 +559,8 @@ export class RoomManager {
                 return { success: true, data: {} };
             const roomId = SessionManager.getPlayerRoom(playerId);
             if (roomId) {
-                const room = this.rooms.get(roomId);
-                if (room) {
-                    const session = room.players.get(playerId) || room.spectators.get(playerId);
-                    room.players.delete(playerId);
-                    room.spectators.delete(playerId);
-                    await socket.leave(roomId);
-                    // ВАЖЛИВО: Можна викликати gameLogic.removePlayer(room.state, playerId) якщо потрібно
-                    if (session) {
-                        this.addSystemMessage(room, `${session.username} left the room`);
-                        this.io
-                            .to(roomId)
-                            .emit("playerLeft", { playerId, username: session.username });
-                        this.io
-                            .to(roomId)
-                            .emit("roomUpdated", { room: this.serializeRoom(room) });
-                    }
-                    if (room.adminId === playerId) {
-                        const newAdmin = room.players.values().next().value;
-                        if (newAdmin) {
-                            room.adminId = newAdmin.id;
-                            newAdmin.role = "admin";
-                            this.io.to(roomId).emit("adminChanged", {
-                                newAdminId: newAdmin.id,
-                                username: newAdmin.username,
-                            });
-                        }
-                        else {
-                            room.adminId = null;
-                        }
-                    }
-                    if (room.players.size === 0 && room.spectators.size === 0) {
-                        room.emptyRoomSince = Date.now();
-                    }
-                }
+                await this.handlePlayerRemoval(roomId, playerId, "leave");
+                await socket.leave(roomId);
             }
             this.socketToPlayerId.delete(socket.id);
             SessionManager.removePlayerFromRoom(playerId);
@@ -579,16 +677,31 @@ export class RoomManager {
             };
         }
         // Ініціалізація або зміна типу голосування
-        if (!room.activeVote || room.activeVote.type !== type) {
+        if (room.activeVote && room.activeVote.type === type) {
+            // Якщо голосування того ж типу
+            if (room.activeVote.voters.includes(playerId)) {
+                // Вже голосував -> скасовуємо голос
+                room.activeVote.voters = room.activeVote.voters.filter((id) => id !== playerId);
+                // Якщо голосів не залишилось - видаляємо голосування
+                if (room.activeVote.voters.length === 0) {
+                    room.activeVote = null;
+                }
+                this.io
+                    .to(roomId)
+                    .emit("roomUpdated", { room: this.serializeRoom(room) });
+                return { success: true };
+            }
+            // Якщо не голосував -> додаємо (піде далі)
+        }
+        else {
+            // Інший тип або немає голосування -> починаємо нове
             room.activeVote = {
                 type: type,
                 voters: [],
             };
         }
-        // Додаємо голос, якщо його ще немає
-        if (!room.activeVote.voters.includes(playerId)) {
-            room.activeVote.voters.push(playerId);
-        }
+        // Додаємо голос
+        room.activeVote.voters.push(playerId);
         const requiredVotes = room.players.size;
         const currentVotes = room.activeVote.voters.length;
         this.addSystemMessage(room, `${room.players.get(playerId)?.username} voted for ${type} (${currentVotes}/${requiredVotes})`);
@@ -637,8 +750,38 @@ export class RoomManager {
         this.io.to(room.id).emit("gameStarted", { roomId: room.id });
         // Потім надсилаємо "чисту" кімнату
         this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
-        // І нарешті новий стан гри
         await this.broadcastGameState(room);
+    }
+    // --- Handle Disconnect (Graceful) ---
+    handleDisconnect(socket) {
+        const playerId = this.socketToPlayerId.get(socket.id);
+        if (!playerId)
+            return;
+        this.socketToPlayerId.delete(socket.id);
+        // We do NOT remove the player immediately. We mark them as offline.
+        // FIX: Only mark offline if this socket is the current active socket for the session
+        // This prevents race condition where a reconnecting user (new socket) gets marked offline by their old socket disconnecting
+        const session = SessionManager.getSession(playerId);
+        // If session doesn't exist or this socket is NOT the current active one, ignore offline logic.
+        // This means the user has likely already reconnected on another socket.
+        if (!session || session.socketId !== socket.id) {
+            return;
+        }
+        SessionManager.setPlayerOffline(playerId);
+        const roomId = SessionManager.getPlayerRoom(playerId);
+        if (roomId) {
+            const room = this.rooms.get(roomId);
+            if (room) {
+                const player = room.players.get(playerId) || room.spectators.get(playerId);
+                if (player) {
+                    player.isOnline = false;
+                    // Notify others
+                    this.io
+                        .to(roomId)
+                        .emit("roomUpdated", { room: this.serializeRoom(room) });
+                }
+            }
+        }
     }
     // --- Heartbeat ---
     async handleHeartbeat(socket) {
@@ -653,6 +796,19 @@ export class RoomManager {
             return { success: false };
         room.lastActivity = Date.now();
         return { success: true };
+    }
+    // --- Check Active Session ---
+    async checkActiveSession(socket, userId) {
+        const roomId = SessionManager.getPlayerRoom(userId);
+        if (!roomId)
+            return { success: true, data: { roomId: null } };
+        const room = this.rooms.get(roomId);
+        if (!room) {
+            // Cleanup orphan session
+            SessionManager.removePlayerFromRoom(userId);
+            return { success: true, data: { roomId: null } };
+        }
+        return { success: true, data: { roomId } };
     }
     // --- Helpers ---
     async broadcastGameState(room) {
@@ -693,7 +849,7 @@ export class RoomManager {
     }
     async checkTimeouts() {
         const now = Date.now();
-        const TURN_LIMIT = 22 * 1000 + 500; // 22с + 0.5с буфер
+        const TURN_LIMIT = 25 * 1000 + 500; // 25с + 0.5с буфер
         for (const room of this.rooms.values()) {
             if (room.status !== "playing" || room.state.isFinished)
                 continue;
@@ -801,6 +957,84 @@ export class RoomManager {
         this.io.to(roomId).emit("roomUpdated", { room: this.serializeRoom(room) });
         return { success: true };
     }
+    // --- Helper: Central Player Removal ---
+    async handlePlayerRemoval(roomId, playerId, reason = "leave") {
+        const room = this.rooms.get(roomId);
+        if (!room) {
+            SessionManager.removePlayerFromRoom(playerId);
+            return;
+        }
+        const session = room.players.get(playerId) || room.spectators.get(playerId);
+        const username = session?.username || "Player";
+        // 1. Logic for Active Game Resignation (if playing and standard leave/switch)
+        // "Timeout" might be handled differently depending on requirements (e.g. grace period),
+        // but here we assume if they are removed via timeout, they lose too.
+        if (room.status === "playing" && room.players.has(playerId) && session) {
+            room.status = "finished";
+            const winnerId = Array.from(room.players.keys()).find((id) => id !== playerId);
+            const winnerName = winnerId
+                ? room.players.get(winnerId)?.username
+                : "Nobody";
+            room.state.winner = winnerId || null;
+            room.state.isFinished = true;
+            const message = reason === "switch"
+                ? `${username} left the game (started new one). Winner: ${winnerName}`
+                : `${username} resigned. Winner: ${winnerName}`;
+            this.addSystemMessage(room, message);
+            await this.broadcastGameState(room);
+        }
+        else if (session) {
+            // Just a leave message if not playing or spectator
+            if (room.status !== "finished") {
+                const msg = reason === "switch"
+                    ? `${username} switched to another room`
+                    : `${username} left the room`;
+                this.addSystemMessage(room, msg);
+            }
+        }
+        // 2. Remove from Room Data
+        room.players.delete(playerId);
+        room.spectators.delete(playerId);
+        // 3. Socket operations
+        // Note: We might not have the socket instance here if it's a timeout or force switch from new socket
+        // We rely on SessionManager or the calling function to handle socket.leave if they have the socket.
+        // However, if we can find the socket via ID:
+        const socketId = this.socketToPlayerId.forEach((pid, sid) => {
+            if (pid === playerId) {
+                const s = this.io.sockets.sockets.get(sid);
+                if (s)
+                    s.leave(roomId);
+            }
+        });
+        // 4. Notify remaining players
+        this.io.to(roomId).emit("playerLeft", {
+            playerId,
+            username,
+        });
+        this.io.to(roomId).emit("roomUpdated", { room: this.serializeRoom(room) });
+        // 5. Admin Transfer
+        if (room.adminId === playerId) {
+            const newAdmin = room.players.values().next().value ||
+                room.spectators.values().next().value;
+            if (newAdmin) {
+                room.adminId = newAdmin.id;
+                newAdmin.role = "admin";
+                this.io.to(roomId).emit("adminChanged", {
+                    newAdminId: newAdmin.id,
+                    username: newAdmin.username,
+                });
+            }
+            else {
+                room.adminId = null;
+            }
+        }
+        // 6. Empty Room Check
+        if (room.players.size === 0 && room.spectators.size === 0) {
+            room.emptyRoomSince = Date.now();
+        }
+        // 7. Session Cleanup
+        SessionManager.removePlayerFromRoom(playerId);
+    }
     serializeRoom(room) {
         return {
             id: room.id,
@@ -833,7 +1067,7 @@ export class RoomManager {
             gameData: p.gameData,
         };
     }
-    cleanupInactiveRooms() {
+    async cleanupInactiveRooms() {
         const now = Date.now();
         for (const [roomId, room] of this.rooms.entries()) {
             if (room.emptyRoomSince &&
@@ -861,6 +1095,27 @@ export class RoomManager {
                     timeLeft,
                 });
             }
+            // --- Cleanup Offline Players ---
+            const playerTimeout = room.settings.playerReturnTimeout || 5 * 60 * 1000;
+            // Check Players
+            // We iterate over a copy of keys to avoid modification issues during iteration
+            for (const pid of Array.from(room.players.keys())) {
+                const session = room.players.get(pid);
+                if (session &&
+                    !session.isOnline &&
+                    now - session.lastSeen > playerTimeout) {
+                    await this.handlePlayerRemoval(roomId, pid, "timeout");
+                }
+            }
+            // Check Spectators
+            for (const pid of Array.from(room.spectators.keys())) {
+                const session = room.spectators.get(pid);
+                if (session &&
+                    !session.isOnline &&
+                    now - session.lastSeen > playerTimeout) {
+                    await this.handlePlayerRemoval(roomId, pid, "timeout");
+                }
+            }
         }
     }
     getRoomStats() {
@@ -880,6 +1135,29 @@ export class RoomManager {
             totalSpectators,
             emptyRooms,
         };
+    }
+    // --- Color Helper ---
+    areColorsSimilar(color1, color2, threshold = 100) {
+        const hexToRgb = (hex) => {
+            const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+            return result
+                ? {
+                    r: parseInt(result[1], 16),
+                    g: parseInt(result[2], 16),
+                    b: parseInt(result[3], 16),
+                }
+                : null;
+        };
+        const c1 = hexToRgb(color1);
+        const c2 = hexToRgb(color2);
+        if (!c1 || !c2)
+            return false;
+        const r = c1.r - c2.r;
+        const g = c1.g - c2.g;
+        const b = c1.b - c2.b;
+        // Euclidean distance
+        const distance = Math.sqrt(r * r + g * g + b * b);
+        return distance < threshold;
     }
     destroy() {
         clearInterval(this.cleanupInterval);
