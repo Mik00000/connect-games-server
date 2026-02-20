@@ -204,7 +204,10 @@ export interface ClientToServerEvents {
     data: { playerId: string },
     callback: (response: CallbackResponse) => void,
   ) => void;
-  startGame: (callback: (response: CallbackResponse) => void) => void; // НОВЕ
+  startGame: (
+    options: { randomSeed?: number; whitePlayerId?: string } | null,
+    callback: (response: CallbackResponse) => void,
+  ) => void; // НОВЕ
   makeMove: (
     moveData: any,
     callback: (response: CallbackResponse) => void,

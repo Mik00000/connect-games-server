@@ -1,6 +1,6 @@
-import { TicTacToeLogic } from "./TicTacToe.js";
 import { ConnectFourLogic } from "./ConnectFour.js";
 // import { BattleshipLogic } from "./Battleship.js";
+import { ChessLogic } from "./Chess.js";
 export class GameRegistry {
     static getGameLogic(gameType) {
         const logic = this.games[gameType];
@@ -11,7 +11,7 @@ export class GameRegistry {
     }
 }
 GameRegistry.games = {
-    "tictactoe": new TicTacToeLogic(),
     "connect-four": new ConnectFourLogic(),
+    chess: new ChessLogic(),
     // "battleship": new BattleshipLogic(),
 };

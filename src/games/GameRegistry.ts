@@ -1,13 +1,14 @@
 // src/games/GameRegistry.ts
 import { IGameLogic } from "../types/game-engine.js";
-import { TicTacToeLogic } from "./TicTacToe.js";
 import { ConnectFourLogic } from "./ConnectFour.js";
 // import { BattleshipLogic } from "./Battleship.js";
-  
+
+import { ChessLogic } from "./Chess.js";
+
 export class GameRegistry {
   private static games: Record<string, IGameLogic<any, any>> = {
-    "tictactoe": new TicTacToeLogic(),
     "connect-four": new ConnectFourLogic(),
+    chess: new ChessLogic(),
     // "battleship": new BattleshipLogic(),
   };
 

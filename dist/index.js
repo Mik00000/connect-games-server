@@ -98,10 +98,15 @@ io.on("connection", (socket) => {
     // ВАЖЛИВО: Замість updateGameState (клієнт надсилає стейт),
     // ми слухаємо makeMove (клієнт надсилає дію)
     // Тобі потрібно буде змінити ClientToServerEvents у типах, додавши makeMove
-    socket.on("startGame", async (callback) => {
+    socket.on("startGame", async (data, callback) => {
+        // Handle optional callback if data is the callback (backward compatibility or odd socket.io behavior if no args sent)
+        if (typeof data === "function") {
+            callback = data;
+            data = null;
+        }
         if (!(await generalLimiter(socket)))
             return;
-        const result = await roomManager.startGame(socket);
+        const result = await roomManager.startGame(socket, data);
         callback(result);
     });
     socket.on("makeMove", async (moveData, callback) => {

@@ -66,6 +66,9 @@ export class RoomManager {
             message: "Leave current room first",
             details: {
               roomId: SessionManager.getPlayerRoom(existingPlayerId),
+              gameType: this.rooms.get(
+                SessionManager.getPlayerRoom(existingPlayerId)!,
+              )?.gameType,
             },
           },
         };
@@ -98,7 +101,10 @@ export class RoomManager {
             error: {
               code: "ALREADY_IN_ROOM",
               message: "You are already in another room",
-              details: { roomId: existingRoomId },
+              details: {
+                roomId: existingRoomId,
+                gameType: this.rooms.get(existingRoomId)?.gameType,
+              },
             },
           };
         }
@@ -210,7 +216,10 @@ export class RoomManager {
             error: {
               code: "ALREADY_IN_ROOM",
               message: "You are already in another room",
-              details: { roomId: existingRoomId },
+              details: {
+                roomId: existingRoomId,
+                gameType: this.rooms.get(existingRoomId)?.gameType,
+              },
             },
           };
         }
@@ -387,7 +396,16 @@ export class RoomManager {
         const gameLogic = GameRegistry.getGameLogic(room.gameType);
 
         // Перевіряємо чи гравець вже є в стейті (щоб не дублювати або не скидати)
-        const alreadyInState = room.state.players.includes(playerId);
+        let alreadyInState = false;
+        if (Array.isArray((room.state as any).players)) {
+          alreadyInState = (room.state as any).players.includes(playerId);
+        } else if ((room.state as any).playerIds) {
+          const pIds = (room.state as any).playerIds;
+          alreadyInState =
+            pIds.white === playerId ||
+            pIds.black === playerId ||
+            Object.values(pIds).includes(playerId);
+        }
 
         if (!alreadyInState) {
           room.state = gameLogic.addPlayer(room.state, {
@@ -720,7 +738,10 @@ export class RoomManager {
       };
     }
   }
-  async startGame(socket: Socket): Promise<CallbackResponse> {
+  async startGame(
+    socket: Socket,
+    options: { randomSeed?: number; whitePlayerId?: string } | null = null,
+  ): Promise<CallbackResponse> {
     const playerId = this.socketToPlayerId.get(socket.id);
     const roomId = this.getPlayerRoom(socket.id);
     if (!roomId || !playerId)
@@ -765,7 +786,7 @@ export class RoomManager {
       gameData: p.gameData,
     }));
 
-    room.state = gameLogic.getInitialState(null, playerProfiles);
+    room.state = gameLogic.getInitialState(options, playerProfiles);
     room.stateHistory = [structuredClone(room.state)];
     room.redoStack = [];
 
@@ -1050,13 +1071,19 @@ export class RoomManager {
 
   private async checkTimeouts() {
     const now = Date.now();
-    const TURN_LIMIT = 25 * 1000 + 500; // 25с + 0.5с буфер
 
     for (const room of this.rooms.values()) {
       if (room.status !== "playing" || room.state.isFinished) continue;
 
-      const currentPlayerId = room.state.currentTurn;
+      let currentPlayerId = room.state.currentTurn;
       if (!currentPlayerId) continue;
+
+      // [CHESS FIX] Map color to ID if needed
+      if (room.gameType === "chess" && room.state.playerIds) {
+        currentPlayerId = room.state.playerIds[currentPlayerId];
+      }
+
+      if (!currentPlayerId) continue; // Should not happen if state is invalid
 
       const timer = room.state.timers?.[currentPlayerId];
       if (!timer) continue;
@@ -1074,8 +1101,15 @@ export class RoomManager {
         continue;
       }
 
-      // 2. Час на хід (ТУТ ЗМІНИ)
-      if (timeSpent > TURN_LIMIT) {
+      // 2. Час на хід
+      let turnLimit = 25 * 1000 + 500; // Default (Connect Four) 25s
+
+      if (room.gameType === "chess") {
+        // В шахах немає ліміту на хід (тільки загальний час)
+        turnLimit = 100 * 60 * 1000;
+      }
+
+      if (timeSpent > turnLimit) {
         const gameLogic = GameRegistry.getGameLogic(room.gameType);
 
         // Перевіряємо, чи гра підтримує обробку таймауту (наш новий метод)
@@ -1105,7 +1139,7 @@ export class RoomManager {
           // Оновлюємо всіх
           await this.broadcastGameState(room);
         } else {
-          // Fallback для ігор, які ще не мають handleTurnTimeout (стара поведінка - програш)
+          // Fallback для ігор, які ще не мають handleTurnTimeout
           await this.handleTimeoutLoss(
             room,
             currentPlayerId,
@@ -1122,17 +1156,43 @@ export class RoomManager {
     loserId: string,
     reason: string,
   ) {
-    room.state.timers[loserId].totalTime = 0;
+    if (room.state.timers && room.state.timers[loserId]) {
+      room.state.timers[loserId].totalTime = 0;
+    }
     room.state.isFinished = true;
-    const winnerId = room.state.players.find((id: string) => id !== loserId);
-    room.state.winner = winnerId || null; // null якщо somehow нікого немає
+
+    // Detect Winner
+    let winnerId: string | null = null;
+
+    if (room.gameType === "chess" && room.state.playerIds) {
+      // Chess: Winner is COLOR (e.g. "white"), but winnerId output expects ID usually?
+      // Wait, room.state.winner in Chess is "white" | "black".
+      // But Game Logic usually expects ID for "winnerId" in events, but State stores Color.
+      // Let's set State correctly first.
+      const loserColor =
+        room.state.playerIds.white === loserId ? "white" : "black";
+      const winnerColor = loserColor === "white" ? "black" : "white";
+      room.state.winner = winnerColor;
+      winnerId = room.state.playerIds[winnerColor];
+    } else if (Array.isArray(room.state.players)) {
+      // ConnectFour style
+      winnerId =
+        room.state.players.find((id: string) => id !== loserId) || null;
+      room.state.winner = winnerId;
+    }
+
     room.status = "finished";
 
-    this.addSystemMessage(room, `⏳ ${reason}`);
+    // Fallback name if we found an ID
+    const winnerName = winnerId
+      ? room.players.get(winnerId)?.username
+      : "Nobody";
+
+    this.addSystemMessage(room, `⏳ ${reason} Winner: ${winnerName}`);
     await this.broadcastGameState(room);
   }
 
-  private togglePause(room: GameRoom) {
+  private async togglePause(room: GameRoom) {
     const now = Date.now();
 
     if (room.status === "playing") {
@@ -1150,15 +1210,18 @@ export class RoomManager {
 
         // Додаємо час паузи до lastMoveTimestamp кожного гравця
         // Це ніби "вирізає" час паузи з історії
-        Object.values(room.state.timers).forEach((timer: any) => {
-          timer.lastMoveTimestamp += pauseDuration;
-        });
+        if (room.state.timers) {
+          Object.values(room.state.timers).forEach((timer: any) => {
+            timer.lastMoveTimestamp += pauseDuration;
+          });
+        }
 
         room.pausedAt = undefined;
       }
       this.addSystemMessage(room, "▶ Game resumed");
     }
 
+    await this.broadcastGameState(room);
     this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
   }
 
