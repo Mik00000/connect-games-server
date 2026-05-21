@@ -15,7 +15,7 @@ export interface PlayerSession {
   adminLostAt?: number; // Коли втратив роль адміністратора
 }
 
-export type VoteType = "restart" | "draw" | "pause";
+export type VoteType = "restart" | "draw" | "pause" | "undo" | "resign";
 
 export interface VoteState {
   type: VoteType;

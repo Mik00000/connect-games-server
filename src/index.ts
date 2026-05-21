@@ -121,13 +121,8 @@ io.on("connection", (socket) => {
     callback(result);
   });
 
-  // Game state events (NEW ARCHITECTURE)
 
-  // ВАЖЛИВО: Замість updateGameState (клієнт надсилає стейт),
-  // ми слухаємо makeMove (клієнт надсилає дію)
-  // Тобі потрібно буде змінити ClientToServerEvents у типах, додавши makeMove
   socket.on("startGame", async (data: any, callback: any) => {
-    // Handle optional callback if data is the callback (backward compatibility or odd socket.io behavior if no args sent)
     if (typeof data === "function") {
       callback = data;
       data = null;
@@ -139,7 +134,6 @@ io.on("connection", (socket) => {
   socket.on("makeMove", async (moveData: any, callback: any) => {
     if (!(await gameLimiter(socket))) return;
 
-    // Якщо callback не передано, створюємо заглушку
     const cb = callback || (() => {});
 
     const result = await roomManager.makeMove(socket, moveData);

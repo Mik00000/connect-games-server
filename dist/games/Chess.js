@@ -164,6 +164,15 @@ export class ChessLogic {
             newState.winner = "draw";
             newState.isFinished = true;
         }
+        // Update History
+        newState.history.push({
+            from,
+            to,
+            piece: piece.type,
+            captured: captured,
+            promotion,
+            notation,
+        });
         return {
             newState,
             isGameFinished: newState.isFinished,

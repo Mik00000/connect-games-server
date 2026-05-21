@@ -159,7 +159,7 @@ export class RoomManager {
                         },
                     };
                 }
-                // [FIX] Force disconnect old socket to prevent race conditions
+                // Force disconnect old socket to prevent race conditions
                 const activeSession = SessionManager.getSession(playerId);
                 if (activeSession &&
                     activeSession.socketId &&
@@ -719,7 +719,10 @@ export class RoomManager {
         }
         // Додаємо голос
         room.activeVote.voters.push(playerId);
-        const requiredVotes = room.players.size;
+        let requiredVotes = room.players.size;
+        if (type === "resign") {
+            requiredVotes = 1;
+        }
         const currentVotes = room.activeVote.voters.length;
         this.addSystemMessage(room, `${room.players.get(playerId)?.username} voted for ${type} (${currentVotes}/${requiredVotes})`);
         if (currentVotes >= requiredVotes) {
@@ -727,7 +730,7 @@ export class RoomManager {
             // Щоб serializedRoom, який полетить у executeVoteAction, вже був чистим
             room.activeVote = null;
             // Тепер виконуємо дію (яка надішле оновлений стейт клієнтам)
-            await this.executeVoteAction(room, type);
+            await this.executeVoteAction(room, type, playerId);
         }
         else {
             // Якщо голосів ще недостатньо - просто оновлюємо прогрес
@@ -738,7 +741,7 @@ export class RoomManager {
         return { success: true };
     }
     // Виконавець дій
-    async executeVoteAction(room, type) {
+    async executeVoteAction(room, type, initiatorId) {
         switch (type) {
             case "restart":
                 await this.performGameRestart(room);
@@ -746,7 +749,63 @@ export class RoomManager {
             case "pause":
                 this.togglePause(room);
                 break;
+            case "undo":
+                await this.performGameUndo(room);
+                break;
+            case "draw":
+                await this.performGameDraw(room);
+                break;
+            case "resign":
+                if (initiatorId)
+                    await this.performGameResign(room, initiatorId);
+                break;
         }
+    }
+    async performGameUndo(room) {
+        if (room.stateHistory.length <= 1)
+            return;
+        room.redoStack.push(structuredClone(room.state));
+        const prevState = room.stateHistory.pop();
+        if (prevState) {
+            room.state = prevState;
+            room.lastActivity = Date.now();
+            this.addSystemMessage(room, "⏪ Move undone by vote");
+            this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
+            await this.broadcastGameState(room);
+        }
+    }
+    async performGameDraw(room) {
+        room.status = "finished";
+        room.state.winner = "draw";
+        this.addSystemMessage(room, "🤝 Match ended in a draw");
+        this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
+        await this.broadcastGameState(room);
+    }
+    async performGameResign(room, initiatorId) {
+        room.status = "finished";
+        const initiatorProfile = room.players.get(initiatorId);
+        if (room.gameType === "chess") {
+            const pIds = room.state.playerIds;
+            if (pIds) {
+                const initiatorColor = pIds.white === initiatorId ? "white" : "black";
+                room.state.winner = initiatorColor === "white" ? "black" : "white";
+                room.state.winReason = "resign";
+            }
+        }
+        else {
+            let opponentId = null;
+            for (const p of room.players.keys()) {
+                if (p !== initiatorId) {
+                    opponentId = p;
+                    break;
+                }
+            }
+            room.state.winner = opponentId;
+            room.state.winReason = "resign";
+        }
+        this.addSystemMessage(room, `🏳️ ${initiatorProfile?.username} resigned`);
+        this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
+        await this.broadcastGameState(room);
     }
     // Той самий метод рестарту, що ми писали раніше (тільки тепер він приватний helper)
     async performGameRestart(room) {

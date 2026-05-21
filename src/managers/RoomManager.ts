@@ -224,7 +224,7 @@ export class RoomManager {
           };
         }
 
-        // [FIX] Force disconnect old socket to prevent race conditions
+        // Force disconnect old socket to prevent race conditions
         const activeSession = SessionManager.getSession(playerId);
         if (
           activeSession &&
@@ -895,7 +895,10 @@ export class RoomManager {
     // Додаємо голос
     room.activeVote.voters.push(playerId);
 
-    const requiredVotes = room.players.size;
+    let requiredVotes = room.players.size;
+    if (type === "resign") {
+      requiredVotes = 1;
+    }
     const currentVotes = room.activeVote.voters.length;
 
     this.addSystemMessage(
@@ -911,7 +914,7 @@ export class RoomManager {
       room.activeVote = null;
 
       // Тепер виконуємо дію (яка надішле оновлений стейт клієнтам)
-      await this.executeVoteAction(room, type);
+      await this.executeVoteAction(room, type, playerId);
     } else {
       // Якщо голосів ще недостатньо - просто оновлюємо прогрес
       this.io
@@ -923,7 +926,7 @@ export class RoomManager {
   }
 
   // Виконавець дій
-  private async executeVoteAction(room: GameRoom, type: VoteType) {
+  private async executeVoteAction(room: GameRoom, type: VoteType, initiatorId?: string) {
     switch (type) {
       case "restart":
         await this.performGameRestart(room);
@@ -931,7 +934,65 @@ export class RoomManager {
       case "pause":
         this.togglePause(room);
         break;
+      case "undo":
+        await this.performGameUndo(room);
+        break;
+      case "draw":
+        await this.performGameDraw(room);
+        break;
+      case "resign":
+        if (initiatorId) await this.performGameResign(room, initiatorId);
+        break;
     }
+  }
+
+  private async performGameUndo(room: GameRoom) {
+    if (room.stateHistory.length <= 1) return;
+    room.redoStack.push(structuredClone(room.state));
+    const prevState = room.stateHistory.pop();
+    if (prevState) {
+      room.state = prevState;
+      room.lastActivity = Date.now();
+      this.addSystemMessage(room, "⏪ Move undone by vote");
+      this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
+      await this.broadcastGameState(room);
+    }
+  }
+
+  private async performGameDraw(room: GameRoom) {
+    room.status = "finished";
+    room.state.winner = "draw";
+    this.addSystemMessage(room, "🤝 Match ended in a draw");
+    this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
+    await this.broadcastGameState(room);
+  }
+
+  private async performGameResign(room: GameRoom, initiatorId: string) {
+    room.status = "finished";
+    const initiatorProfile = room.players.get(initiatorId);
+    
+    if (room.gameType === "chess") {
+      const pIds = (room.state as any).playerIds;
+      if (pIds) {
+        const initiatorColor = pIds.white === initiatorId ? "white" : "black";
+        room.state.winner = initiatorColor === "white" ? "black" : "white";
+        room.state.winReason = "resign";
+      }
+    } else {
+      let opponentId = null;
+      for (const p of room.players.keys()) {
+        if (p !== initiatorId) {
+          opponentId = p;
+          break;
+        }
+      }
+      room.state.winner = opponentId;
+      room.state.winReason = "resign";
+    }
+    
+    this.addSystemMessage(room, `🏳️ ${initiatorProfile?.username} resigned`);
+    this.io.to(room.id).emit("roomUpdated", { room: this.serializeRoom(room) });
+    await this.broadcastGameState(room);
   }
 
   // Той самий метод рестарту, що ми писали раніше (тільки тепер він приватний helper)

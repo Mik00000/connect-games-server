@@ -228,6 +228,16 @@ export class ChessLogic implements IGameLogic<ChessState, ChessMove> {
       newState.isFinished = true;
     }
 
+    // Update History
+    newState.history.push({
+      from,
+      to,
+      piece: piece.type,
+      captured: captured as any,
+      promotion,
+      notation,
+    });
+
     return {
       newState,
       isGameFinished: newState.isFinished,
